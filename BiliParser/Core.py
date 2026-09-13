@@ -11,29 +11,26 @@ from ErisPulse import sdk
 from ErisPulse.Core.Bases import BaseModule
 from ErisPulse.Core.Event import command, message
 
+from .Cards import build_card
+from .Parsers import BiliContentParser
+from .Renderer import MoeRenderer
+from .utils import _format_count, _format_duration
+
 
 _BILI_LINK_REGEX = re.compile(
-    r"(?:https?://(?:www\.)?bilibili\.com/video/((?:BV[\w]+)|(?:av\d+))"
-    r"|(?:https?://)?b23\.tv/([\w]+)"
-    r"|(?<!\w)((?:BV[\w]{6,12})|(?:av\d+))(?!\w))",
+    r"(?:https?://)?(?:www\.|m\.)?bilibili\.com/video/(?P<full_video>BV\w+|av\d+)"
+    r"|(?:https?://)?(?:www\.|m\.)?bilibili\.com/opus/(?P<opus>\d+)"
+    r"|(?:https?://)?(?:www\.)?bilibili\.com/dynamic/(?P<dynamic>\d+)"
+    r"|(?:https?://)?t\.bilibili\.com/(?P<t_dynamic>\d+)"
+    r"|(?:https?://)?(?:www\.)?bilibili\.com/read/cv(?P<article>\d+)"
+    r"|(?:https?://)?live\.bilibili\.com/(?P<live>\d+)"
+    r"|(?:https?://)?(?:www\.)?bilibili\.com/bangumi/play/ep(?P<bangumi_ep>\d+)"
+    r"|(?:https?://)?(?:www\.)?bilibili\.com/bangumi/play/ss(?P<bangumi_ss>\d+)"
+    r"|(?:https?://)?b23\.tv/(?P<short>[\w]+)"
+    r"|(?<!\w)(?P<bare_video>BV\w{6,12}|av\d+)(?!\w)"
+    r"|(?<!\w)(?P<bare_article>cv\d+)(?!\w)",
     re.IGNORECASE,
 )
-
-
-def _format_count(n: int) -> str:
-    if n >= 100_000_000:
-        return f"{n / 100_000_000:.1f}亿"
-    if n >= 10_000:
-        return f"{n / 10_000:.1f}万"
-    return str(n)
-
-
-def _format_duration(seconds: int) -> str:
-    m, s = divmod(seconds, 60)
-    h, m = divmod(m, 60)
-    if h > 0:
-        return f"{h}:{m:02d}:{s:02d}"
-    return f"{m}:{s:02d}"
 
 
 class BiliTemplates:
@@ -269,7 +266,7 @@ class BiliVideoParser:
         self._cache: Dict[str, Tuple[dict, float]] = {}
         self._cache_ttl = config.get("cache_ttl", 600)
 
-    async def resolve_short_url(self, short_code: str) -> Optional[str]:
+    async def resolve_short_url(self, short_code: str) -> Optional[tuple]:
         url = f"https://b23.tv/{short_code}"
         try:
             async with aiohttp.ClientSession(
@@ -278,36 +275,81 @@ class BiliVideoParser:
                 async with session.get(url, allow_redirects=False) as resp:
                     if resp.status in (301, 302):
                         redirect_url = resp.headers.get("Location", "")
-                        match = re.search(
-                            r"(?:BV[\w]+|av\d+)", redirect_url, re.IGNORECASE
-                        )
-                        if match:
-                            result = match.group(0)
-                            if result[:2].lower() == "bv":
-                                result = "BV" + result[2:]
-                            return result
+                        return self._classify_url(redirect_url)
             return None
         except Exception as e:
             self.logger.warning(f"解析短链接失败: {url} - {e}")
             return None
 
-    def extract_ids(self, text: str) -> List:
+    @staticmethod
+    def _classify_url(url: str) -> Optional[tuple]:
+        match = re.search(
+            r"bilibili\.com/video/(BV\w+|av\d+)", url, re.IGNORECASE
+        )
+        if match:
+            return ("video", BiliVideoParser._normalize_video_id(match.group(1)))
+        match = re.search(r"bilibili\.com/opus/(\d+)", url)
+        if match:
+            return ("opus", match.group(1))
+        match = re.search(r"bilibili\.com/dynamic/(\d+)", url)
+        if match:
+            return ("opus", match.group(1))
+        match = re.search(r"t\.bilibili\.com/(\d+)", url)
+        if match:
+            return ("opus", match.group(1))
+        match = re.search(r"bilibili\.com/read/cv(\d+)", url, re.IGNORECASE)
+        if match:
+            return ("article", match.group(1))
+        match = re.search(r"live\.bilibili\.com/(\d+)", url)
+        if match:
+            return ("live", match.group(1))
+        match = re.search(r"bangumi/play/ep(\d+)", url, re.IGNORECASE)
+        if match:
+            return ("bangumi", f"ep:{match.group(1)}")
+        match = re.search(r"bangumi/play/ss(\d+)", url, re.IGNORECASE)
+        if match:
+            return ("bangumi", f"ss:{match.group(1)}")
+        return None
+
+    @staticmethod
+    def _normalize_video_id(vid: str) -> str:
+        if vid[:2].lower() == "bv":
+            return "BV" + vid[2:]
+        return vid
+
+    def extract_ids(self, text: str) -> List[tuple]:
         results = []
         seen = set()
+
+        def add(item):
+            if item not in seen:
+                seen.add(item)
+                results.append(item)
+
         for match in _BILI_LINK_REGEX.finditer(text):
-            bv_or_av = match.group(1) or match.group(3)
-            short_code = match.group(2)
-            if bv_or_av:
-                if bv_or_av[:2].lower() == "bv":
-                    key = "BV" + bv_or_av[2:]
-                else:
-                    key = bv_or_av
-                if key not in seen:
-                    seen.add(key)
-                    results.append(key)
-            elif short_code and short_code not in seen:
-                seen.add(short_code)
-                results.append(("short", short_code))
+            gd = match.groupdict()
+            if gd.get("full_video"):
+                add(("video", self._normalize_video_id(gd["full_video"])))
+            elif gd.get("opus"):
+                add(("opus", gd["opus"]))
+            elif gd.get("dynamic"):
+                add(("opus", gd["dynamic"]))
+            elif gd.get("t_dynamic"):
+                add(("opus", gd["t_dynamic"]))
+            elif gd.get("article"):
+                add(("article", gd["article"]))
+            elif gd.get("live"):
+                add(("live", gd["live"]))
+            elif gd.get("bangumi_ep"):
+                add(("bangumi", f"ep:{gd['bangumi_ep']}"))
+            elif gd.get("bangumi_ss"):
+                add(("bangumi", f"ss:{gd['bangumi_ss']}"))
+            elif gd.get("short"):
+                add(("short", gd["short"]))
+            elif gd.get("bare_video"):
+                add(("video", self._normalize_video_id(gd["bare_video"])))
+            elif gd.get("bare_article"):
+                add(("article", gd["bare_article"][2:]))
         return results
 
     def _get_cache(self, key: str) -> Optional[dict]:
@@ -530,6 +572,8 @@ class Main(BaseModule):
         self.logger = sdk.logger.get_child("BiliParser")
         self.config = self._load_config()
         self.parser = BiliVideoParser(self.logger, self.config)
+        self.content_parser = BiliContentParser(self.logger, self.config)
+        self.renderer = MoeRenderer(sdk, self.logger, self.config)
 
     @staticmethod
     def get_load_strategy():
@@ -556,6 +600,9 @@ class Main(BaseModule):
                 "download_cooldown": 60,
                 "max_file_size": 104857600,
                 "download_retries": 3,
+                "render_mode": "auto",
+                "render_width": 880,
+                "theme_mode": "auto",
             }
             sdk.config.setConfig("BiliParser", default_config, immediate=True)
             self.logger.info("已创建默认配置")
@@ -575,7 +622,10 @@ class Main(BaseModule):
         self.logger.info("BiliParser 模块已卸载")
 
     def _register_commands(self):
-        @command("bili", help="解析B站视频链接")
+        @command(
+            "bili",
+            help="解析B站链接（视频/动态/专栏/直播/番剧）",
+        )
         async def bili_cmd(event):
             event.mark_processed()
             args = event.get_command_args()
@@ -588,10 +638,10 @@ class Main(BaseModule):
 
             resolved_ids = await self._resolve_all_ids(ids)
             if not resolved_ids:
-                await event.reply("未找到有效的B站视频链接")
+                await event.reply("未找到有效的B站链接")
                 return
 
-            await self._send_video_info(event, resolved_ids[0])
+            await self._send_content(event, resolved_ids[0])
 
     _SEND_MODE_MAP = {
         "only_info": "只发详情",
@@ -671,18 +721,22 @@ class Main(BaseModule):
             resolved_ids = await self._resolve_all_ids(ids)
             max_count = self.config.get("max_videos_per_message", 3)
 
-            for vid in resolved_ids[:max_count]:
-                if auto_download:
+            for content_id in resolved_ids[:max_count]:
+                if content_id[0] == "video" and auto_download:
                     if send_mode == "only_video":
-                        await self._send_video_file(event, vid)
+                        await self._send_video_file(event, content_id[1])
                     elif send_mode == "both":
-                        await self._send_video_info(event, vid, skip_download_hint=True)
-                        await self._send_video_file(event, vid)
+                        await self._send_video_info(
+                            event, content_id[1], skip_download_hint=True
+                        )
+                        await self._send_video_file(event, content_id[1])
                     else:
-                        await self._send_video_info(event, vid, skip_download_hint=True)
-                        await self._send_video_file(event, vid)
+                        await self._send_video_info(
+                            event, content_id[1], skip_download_hint=True
+                        )
+                        await self._send_video_file(event, content_id[1])
                 else:
-                    await self._send_video_info(event, vid)
+                    await self._send_content(event, content_id)
 
     _WATCH_KEYWORDS = frozenset(
         {
@@ -775,16 +829,73 @@ class Main(BaseModule):
             return
         await self._send_video_file(reply_event, video_id)
 
-    async def _resolve_all_ids(self, ids: list) -> List[str]:
+    async def _resolve_all_ids(self, ids: list) -> List[tuple]:
         resolved = []
         for item in ids:
             if isinstance(item, tuple) and item[0] == "short":
                 real_id = await self.parser.resolve_short_url(item[1])
                 if real_id:
                     resolved.append(real_id)
-            else:
+            elif isinstance(item, tuple):
                 resolved.append(item)
+            else:
+                resolved.append(("video", item))
         return resolved
+
+    def _render_enabled(self) -> bool:
+        return self.config.get("render_mode", "auto") != "off"
+
+    async def _send_content(self, event, content_id: tuple):
+        if content_id[0] == "video":
+            await self._send_video_info(event, content_id[1])
+        else:
+            await self._send_generic_info(event, content_id)
+
+    async def _send_generic_info(self, event, content_id: tuple):
+        content_type, cid = content_id
+        info = await self.content_parser.parse(content_type, cid)
+        if not info:
+            await event.reply("解析失败，该内容可能需要登录或已失效")
+            return
+
+        if self._render_enabled():
+            png = await self.renderer.render(info)
+            if png:
+                try:
+                    await event.reply(png, method="Image")
+                    return
+                except Exception as e:
+                    self.logger.warning(f"发送渲染卡片失败: {e}")
+
+        templates = build_card(info, self.config)
+        platform = event.get_platform()
+        fmt_name, content = self._select_best_format(platform, templates)
+
+        if content_type == "opus":
+            for url in info.get("images") or []:
+                try:
+                    await event.reply(url, method="Image")
+                except Exception as e:
+                    self.logger.debug(f"发送动态图片失败: {e}")
+        elif info.get("cover"):
+            try:
+                await event.reply(info["cover"], method="Image")
+            except Exception as e:
+                self.logger.debug(f"发送封面图失败: {e}")
+
+        try:
+            await event.reply(content, method=fmt_name)
+        except Exception:
+            await event.reply(templates["text"])
+
+    async def _register_download_wait(self, event, video_id: str):
+        async def on_download_reply(reply_event):
+            await self._handle_download_reply(reply_event, video_id)
+
+        await event.wait_reply(
+            timeout=60,
+            callback=on_download_reply,
+        )
 
     def _select_best_format(self, platform: str, templates: Dict[str, str]) -> tuple:
         try:
@@ -818,6 +929,26 @@ class Main(BaseModule):
         )
         comments_text = BiliTemplates.build_comments_text(comments) if comments else ""
 
+        download_enabled = (
+            not skip_download_hint and self.config.get("enable_download", True)
+        )
+
+        if self._render_enabled():
+            png = await self.renderer.render(
+                {**info, "type": "video"},
+                comments_html=comments_html,
+                download_hint=download_enabled,
+            )
+            if png:
+                try:
+                    await event.reply(png, method="Image")
+                except Exception as e:
+                    self.logger.warning(f"发送渲染卡片失败: {e}")
+                else:
+                    if download_enabled:
+                        await self._register_download_wait(event, video_id)
+                    return
+
         templates_set = {
             "html": BiliTemplates._build_html(info, self.config, comments_html),
             "markdown": BiliTemplates._build_markdown(info, self.config, comments_md),
@@ -833,7 +964,7 @@ class Main(BaseModule):
             except Exception as e:
                 self.logger.debug(f"发送封面图失败: {e}")
 
-        if not skip_download_hint and self.config.get("enable_download", True):
+        if download_enabled:
             download_hint = "\n\n想看这个视频吗？回复：`我要看这个`"
             content += download_hint
 
@@ -842,12 +973,5 @@ class Main(BaseModule):
         except Exception:
             await event.reply(templates_set["text"])
 
-        if not skip_download_hint and self.config.get("enable_download", True):
-
-            async def on_download_reply(reply_event):
-                await self._handle_download_reply(reply_event, video_id)
-
-            await event.wait_reply(
-                timeout=60,
-                callback=on_download_reply,
-            )
+        if download_enabled:
+            await self._register_download_wait(event, video_id)

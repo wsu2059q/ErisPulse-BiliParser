@@ -1,15 +1,21 @@
 [project]
 name = "ErisPulse-BiliParser"
-version = "1.1.1"
-description = "B站视频解析模块，自动解析视频链接并展示详细信息、热门评论与弹幕"
+version = "1.2.0"
+description = "B站解析模块，自动解析视频/图文动态/专栏/直播/番剧链接，moe风格卡片渲染，支持热门评论与视频下载"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
 authors = [ { name = "wsu2059", email = "wsu2059@qq.com" } ]
 
 dependencies = [
-    "bilibili-api-python>=16.0.0",
+    "bilibili-api-python>=17.0.0",
 ]
 
 [project.entry-points."erispulse.module"]
 "BiliParser" = "BiliParser:Main"
+
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["BiliParser"]

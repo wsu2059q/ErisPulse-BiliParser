@@ -1,6 +1,6 @@
 [project]
 name = "ErisPulse-BiliParser"
-version = "1.2.0"
+version = "1.2.1"
 description = "B站解析模块，自动解析视频/图文动态/专栏/直播/番剧链接，moe风格卡片渲染，支持热门评论与视频下载"
 readme = "README.md"
 requires-python = ">=3.10"
